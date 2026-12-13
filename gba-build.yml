@@ -1,0 +1,937 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Criar projeto Android
+        run: |
+          mkdir -p app/src/main/java/com/example/gba
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Gba"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.gba"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.gba"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "0.1"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="GBA" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/gba/Gba.kt <<'EOF'
+          package com.example.gba
+
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          private val HI = 0xFF000000.toInt()
+
+          class Gba {
+              private fun buf(n: Int): ByteBuffer = ByteBuffer.allocate(n).order(ByteOrder.LITTLE_ENDIAN)
+              private val ewram = buf(0x40000)
+              private val iwram = buf(0x8000)
+              private val io = buf(0x400)
+              private val pal = buf(0x400)
+              private val vram = buf(0x18000)
+              private val oam = buf(0x400)
+              private var rom = buf(0)
+              private var romLen = 0
+              val screen = IntArray(240 * 160)
+              @Volatile var keys = 0x3FF
+
+              val r = IntArray(16)
+              private var fN = false
+              private var fZ = false
+              private var fC = false
+              private var fV = false
+              private var ctl = 0x1F
+              private val bR13 = IntArray(6)
+              private val bR14 = IntArray(6)
+              private val spsrB = IntArray(6)
+              private var halted = false
+              private var pcOff = 4
+              private var shC = false
+
+              fun load(bytes: ByteArray) {
+                  ewram.array().fill(0); iwram.array().fill(0); io.array().fill(0)
+                  pal.array().fill(0); vram.array().fill(0); oam.array().fill(0)
+                  rom = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                  romLen = bytes.size
+                  r.fill(0); bR13.fill(0); bR14.fill(0); spsrB.fill(0)
+                  r[13] = 0x03007F00
+                  bR13[3] = 0x03007FE0
+                  bR13[2] = 0x03007FA0
+                  ctl = 0x1F
+                  fN = false; fZ = false; fC = false; fV = false
+                  r[15] = 0x08000000
+                  halted = false
+              }
+
+              // ---------- memoria ----------
+              private fun vi(a: Int): Int { val i = a and 0x1FFFF; return if (i >= 0x18000) i - 0x8000 else i }
+              private fun ri(a: Int) = a and 0x1FFFFFF
+
+              fun rd8(a: Int): Int = when (a ushr 24) {
+                  2 -> ewram.get(a and 0x3FFFF).toInt() and 255
+                  3 -> iwram.get(a and 0x7FFF).toInt() and 255
+                  4 -> io.get(a and 0x3FF).toInt() and 255
+                  5 -> pal.get(a and 0x3FF).toInt() and 255
+                  6 -> vram.get(vi(a)).toInt() and 255
+                  7 -> oam.get(a and 0x3FF).toInt() and 255
+                  in 8..13 -> { val i = ri(a); if (i < romLen) rom.get(i).toInt() and 255 else 0 }
+                  else -> 0
+              }
+
+              fun rd16(a: Int): Int {
+                  val p = a and 1.inv()
+                  return when (a ushr 24) {
+                      2 -> ewram.getShort(p and 0x3FFFF).toInt() and 0xFFFF
+                      3 -> iwram.getShort(p and 0x7FFF).toInt() and 0xFFFF
+                      4 -> io.getShort(p and 0x3FF).toInt() and 0xFFFF
+                      5 -> pal.getShort(p and 0x3FF).toInt() and 0xFFFF
+                      6 -> vram.getShort(vi(p)).toInt() and 0xFFFF
+                      7 -> oam.getShort(p and 0x3FF).toInt() and 0xFFFF
+                      in 8..13 -> { val i = ri(p); if (i + 1 < romLen) rom.getShort(i).toInt() and 0xFFFF else 0 }
+                      else -> 0
+                  }
+              }
+
+              fun rd32(a: Int): Int {
+                  val p = a and 3.inv()
+                  return when (a ushr 24) {
+                      2 -> ewram.getInt(p and 0x3FFFF)
+                      3 -> iwram.getInt(p and 0x7FFF)
+                      4 -> io.getInt(p and 0x3FF)
+                      5 -> pal.getInt(p and 0x3FF)
+                      6 -> vram.getInt(vi(p))
+                      7 -> oam.getInt(p and 0x3FF)
+                      in 8..13 -> { val i = ri(p); if (i + 3 < romLen) rom.getInt(i) else 0 }
+                      else -> 0
+                  }
+              }
+
+              private fun ioW16(o: Int, v: Int) {
+                  when (o) {
+                      0x202 -> io.putShort(0x202, (io.getShort(0x202).toInt() and v.inv()).toShort())
+                      0x04 -> io.putShort(4, ((v and 0xFFF8) or (io.getShort(4).toInt() and 7)).toShort())
+                      0x06, 0x130 -> {}
+                      else -> io.putShort(o, v.toShort())
+                  }
+              }
+
+              fun wr8(a: Int, v: Int) {
+                  val b = v and 255
+                  when (a ushr 24) {
+                      2 -> ewram.put(a and 0x3FFFF, b.toByte())
+                      3 -> iwram.put(a and 0x7FFF, b.toByte())
+                      4 -> {
+                          val o = a and 0x3FE
+                          val old = io.getShort(o).toInt() and 0xFFFF
+                          val nv = if ((a and 1) == 0) (old and 0xFF00) or b else (old and 0xFF) or (b shl 8)
+                          ioW16(o, nv)
+                      }
+                      5 -> pal.putShort(a and 0x3FE, (b or (b shl 8)).toShort())
+                      6 -> { val i = vi(a) and 1.inv(); if (i < 0x14000) vram.putShort(i, (b or (b shl 8)).toShort()) }
+                  }
+              }
+
+              fun wr16(a: Int, v: Int) {
+                  val p = a and 1.inv()
+                  when (a ushr 24) {
+                      2 -> ewram.putShort(p and 0x3FFFF, v.toShort())
+                      3 -> iwram.putShort(p and 0x7FFF, v.toShort())
+                      4 -> ioW16(p and 0x3FF, v and 0xFFFF)
+                      5 -> pal.putShort(p and 0x3FF, v.toShort())
+                      6 -> vram.putShort(vi(p), v.toShort())
+                      7 -> oam.putShort(p and 0x3FF, v.toShort())
+                  }
+              }
+
+              fun wr32(a: Int, v: Int) {
+                  val p = a and 3.inv()
+                  when (a ushr 24) {
+                      2 -> ewram.putInt(p and 0x3FFFF, v)
+                      3 -> iwram.putInt(p and 0x7FFF, v)
+                      4 -> { ioW16(p and 0x3FF, v and 0xFFFF); ioW16((p and 0x3FF) + 2, v ushr 16) }
+                      5 -> pal.putInt(p and 0x3FF, v)
+                      6 -> vram.putInt(vi(p), v)
+                      7 -> oam.putInt(p and 0x3FF, v)
+                  }
+              }
+
+              // ---------- video ----------
+              private fun color(c: Int): Int {
+                  val rr = c and 31
+                  val gg = (c shr 5) and 31
+                  val bb = (c shr 10) and 31
+                  return (0xFF shl 24) or (((rr shl 3) or (rr shr 2)) shl 16) or (((gg shl 3) or (gg shr 2)) shl 8) or ((bb shl 3) or (bb shr 2))
+              }
+
+              private fun vb(i: Int): Int = if (i in 0 until 0x18000) vram.get(i).toInt() and 255 else 0
+
+              private fun drawTextBg(i: Int, y: Int) {
+                  val cnt = io.getShort(8 + i * 2).toInt() and 0xFFFF
+                  val hofs = io.getShort(0x10 + i * 4).toInt() and 0x1FF
+                  val vofs = io.getShort(0x12 + i * 4).toInt() and 0x1FF
+                  val cb = ((cnt shr 2) and 3) * 0x4000
+                  val sb = ((cnt shr 8) and 31) * 0x800
+                  val sz = (cnt shr 14) and 3
+                  val wide = (sz and 1) != 0
+                  val tall = (sz and 2) != 0
+                  val w = if (wide) 512 else 256
+                  val h = if (tall) 512 else 256
+                  val is8 = (cnt and 0x80) != 0
+                  val sy = (y + vofs) and (h - 1)
+                  for (x in 0 until 240) {
+                      val sx = (x + hofs) and (w - 1)
+                      val tx = sx shr 3
+                      val ty = sy shr 3
+                      var blk = 0
+                      if (wide && tx >= 32) blk += 1
+                      if (tall && ty >= 32) blk += if (wide) 2 else 1
+                      val e = vram.getShort(sb + blk * 0x800 + ((ty and 31) * 32 + (tx and 31)) * 2).toInt() and 0xFFFF
+                      var px = sx and 7
+                      var py = sy and 7
+                      if ((e and 0x400) != 0) px = 7 - px
+                      if ((e and 0x800) != 0) py = 7 - py
+                      val tile = e and 0x3FF
+                      val idx: Int
+                      if (is8) {
+                          idx = vb(cb + tile * 64 + py * 8 + px)
+                      } else {
+                          val bt = vb(cb + tile * 32 + py * 4 + (px shr 1))
+                          idx = if ((px and 1) != 0) bt shr 4 else bt and 15
+                      }
+                      if (idx != 0) {
+                          val pi = if (is8) idx else (e shr 12) * 16 + idx
+                          screen[y * 240 + x] = color(pal.getShort(pi * 2).toInt() and 0xFFFF)
+                      }
+                  }
+              }
+
+              private fun renderLine(y: Int) {
+                  val dc = io.getShort(0).toInt() and 0xFFFF
+                  val base = y * 240
+                  if ((dc and 0x80) != 0) {
+                      for (x in 0 until 240) screen[base + x] = -1
+                      return
+                  }
+                  val bd = color(pal.getShort(0).toInt() and 0xFFFF)
+                  for (x in 0 until 240) screen[base + x] = bd
+                  val mode = dc and 7
+                  when (mode) {
+                      0, 1 -> {
+                          val n = if (mode == 0) 4 else 2
+                          for (p in 3 downTo 0) {
+                              for (i in n - 1 downTo 0) {
+                                  if ((dc and (0x100 shl i)) != 0 && (io.getShort(8 + i * 2).toInt() and 3) == p) drawTextBg(i, y)
+                              }
+                          }
+                      }
+                      3 -> if ((dc and 0x400) != 0) {
+                          for (x in 0 until 240) screen[base + x] = color(vram.getShort((y * 240 + x) * 2).toInt() and 0xFFFF)
+                      }
+                      4 -> if ((dc and 0x400) != 0) {
+                          val fb = if ((dc and 0x10) != 0) 0xA000 else 0
+                          for (x in 0 until 240) {
+                              val idx = vb(fb + y * 240 + x)
+                              screen[base + x] = color(pal.getShort(idx * 2).toInt() and 0xFFFF)
+                          }
+                      }
+                      5 -> if ((dc and 0x400) != 0 && y < 128) {
+                          val fb = if ((dc and 0x10) != 0) 0xA000 else 0
+                          for (x in 0 until 160) screen[base + x] = color(vram.getShort(fb + (y * 160 + x) * 2).toInt() and 0xFFFF)
+                      }
+                  }
+              }
+
+              fun runFrame() {
+                  io.putShort(0x130, keys.toShort())
+                  for (line in 0 until 228) {
+                      io.putShort(6, line.toShort())
+                      var ds = io.getShort(4).toInt() and 0xFFF8
+                      if (line in 160..226) ds = ds or 1
+                      if (line == ((ds shr 8) and 255)) ds = ds or 4
+                      io.putShort(4, ds.toShort())
+                      if (line == 160) halted = false
+                      var cyc = 0
+                      while (cyc < 1232 && !halted) { step(); cyc += 2 }
+                      if (line < 160) renderLine(line)
+                  }
+              }
+
+              // ---------- CPU ----------
+              private fun mi(m: Int): Int = when (m and 0x1F) { 0x11 -> 1; 0x12 -> 2; 0x13 -> 3; 0x17 -> 4; 0x1B -> 5; else -> 0 }
+
+              private fun getCpsr(): Int =
+                  (if (fN) 1 shl 31 else 0) or (if (fZ) 1 shl 30 else 0) or (if (fC) 1 shl 29 else 0) or (if (fV) 1 shl 28 else 0) or ctl
+
+              private fun setCpsr(v: Int) {
+                  val oi = mi(ctl)
+                  val ni = mi(v)
+                  if (oi != ni) {
+                      bR13[oi] = r[13]; bR14[oi] = r[14]
+                      r[13] = bR13[ni]; r[14] = bR14[ni]
+                  }
+                  ctl = v and 0xFF
+                  fN = v < 0
+                  fZ = (v and 0x40000000) != 0
+                  fC = (v and 0x20000000) != 0
+                  fV = (v and 0x10000000) != 0
+              }
+
+              private fun cond(c: Int): Boolean = when (c) {
+                  0 -> fZ; 1 -> !fZ; 2 -> fC; 3 -> !fC; 4 -> fN; 5 -> !fN; 6 -> fV; 7 -> !fV
+                  8 -> fC && !fZ; 9 -> !fC || fZ; 10 -> fN == fV; 11 -> fN != fV
+                  12 -> !fZ && fN == fV; 13 -> fZ || fN != fV
+                  else -> true
+              }
+
+              private fun g(n: Int): Int = if (n == 15) r[15] + pcOff else r[n]
+
+              private fun setR(n: Int, v: Int) {
+                  if (n == 15) r[15] = if ((ctl and 0x20) != 0) v and 1.inv() else v and 3.inv() else r[n] = v
+              }
+
+              private fun shift(type: Int, v: Int, amtIn: Int, imm: Boolean): Int {
+                  var amt = amtIn
+                  var res = v
+                  shC = fC
+                  when (type) {
+                      0 -> {
+                          if (amt != 0) {
+                              if (amt < 32) { shC = ((v ushr (32 - amt)) and 1) != 0; res = v shl amt }
+                              else { shC = amt == 32 && (v and 1) != 0; res = 0 }
+                          }
+                      }
+                      1 -> {
+                          if (amt == 0 && imm) amt = 32
+                          if (amt != 0) {
+                              if (amt < 32) { shC = ((v ushr (amt - 1)) and 1) != 0; res = v ushr amt }
+                              else { shC = amt == 32 && v < 0; res = 0 }
+                          }
+                      }
+                      2 -> {
+                          if (amt == 0 && imm) amt = 32
+                          if (amt != 0) {
+                              if (amt < 32) { shC = ((v ushr (amt - 1)) and 1) != 0; res = v shr amt }
+                              else { shC = v < 0; res = v shr 31 }
+                          }
+                      }
+                      else -> {
+                          if (amt == 0) {
+                              if (imm) { shC = (v and 1) != 0; res = (if (fC) Int.MIN_VALUE else 0) or (v ushr 1) }
+                          } else {
+                              val a = amt and 31
+                              if (a == 0) { shC = v < 0 } else { res = v.rotateRight(a); shC = res < 0 }
+                          }
+                      }
+                  }
+                  return res
+              }
+
+              private fun addC(a: Int, b: Int, cin: Int, s: Boolean): Int {
+                  val t = (a.toLong() and 0xFFFFFFFFL) + (b.toLong() and 0xFFFFFFFFL) + cin
+                  val res = t.toInt()
+                  if (s) { fN = res < 0; fZ = res == 0; fC = t > 0xFFFFFFFFL; fV = ((a xor res) and (b xor res)) < 0 }
+                  return res
+              }
+
+              private fun logic(res: Int, s: Boolean, sc: Boolean): Int {
+                  if (s) { fN = res < 0; fZ = res == 0; fC = sc }
+                  return res
+              }
+
+              private fun aluOp(opc: Int, a: Int, b: Int, s: Boolean, sc: Boolean): Int {
+                  val cin = if (fC) 1 else 0
+                  return when (opc) {
+                      0, 8 -> logic(a and b, s, sc)
+                      1, 9 -> logic(a xor b, s, sc)
+                      2, 10 -> addC(a, b.inv(), 1, s)
+                      3 -> addC(b, a.inv(), 1, s)
+                      4, 11 -> addC(a, b, 0, s)
+                      5 -> addC(a, b, cin, s)
+                      6 -> addC(a, b.inv(), cin, s)
+                      7 -> addC(b, a.inv(), cin, s)
+                      12 -> logic(a or b, s, sc)
+                      13 -> logic(b, s, sc)
+                      14 -> logic(a and b.inv(), s, sc)
+                      else -> logic(b.inv(), s, sc)
+                  }
+              }
+
+              private fun swi(n: Int) {
+                  when (n) {
+                      2, 4, 5 -> halted = true
+                      6 -> {
+                          val a = r[0]; val b = r[1]
+                          if (b != 0) { r[0] = a / b; r[1] = a % b; r[3] = Math.abs(a / b) }
+                      }
+                  }
+              }
+
+              private fun bx(t: Int) {
+                  if ((t and 1) != 0) { ctl = ctl or 0x20; r[15] = t and 1.inv() }
+                  else { ctl = ctl and 0x20.inv(); r[15] = t and 3.inv() }
+              }
+
+              private fun spsr(): Int { val i = mi(ctl); return if (i == 0) getCpsr() else spsrB[i] }
+
+              fun step() {
+                  if (halted) return
+                  if ((ctl and 0x20) != 0) thumb() else arm()
+              }
+
+              private fun arm() {
+                  pcOff = 4
+                  val pc = r[15]
+                  val ins = rd32(pc)
+                  r[15] = pc + 4
+                  val c = ins ushr 28
+                  if (c != 14 && !cond(c)) return
+                  val rn = (ins shr 16) and 15
+                  val rd = (ins shr 12) and 15
+                  when {
+                      (ins and 0x0FFFFFF0) == 0x012FFF10 -> bx(g(ins and 15))
+                      (ins and 0x0FC000F0) == 0x90 -> {
+                          val rs = (ins shr 8) and 15
+                          val rm = ins and 15
+                          var res = r[rm] * r[rs]
+                          if ((ins and 0x200000) != 0) res += r[rd]
+                          r[rn] = res
+                          if ((ins and 0x100000) != 0) { fN = res < 0; fZ = res == 0 }
+                      }
+                      (ins and 0x0F8000F0) == 0x800090 -> {
+                          val m = 0xFFFFFFFFL
+                          val rs = (ins shr 8) and 15
+                          val rm = ins and 15
+                          var res: Long = if ((ins and 0x400000) != 0) r[rm].toLong() * r[rs].toLong()
+                                          else (r[rm].toLong() and m) * (r[rs].toLong() and m)
+                          if ((ins and 0x200000) != 0) res += (r[rn].toLong() shl 32) or (r[rd].toLong() and m)
+                          r[rd] = res.toInt()
+                          r[rn] = (res shr 32).toInt()
+                          if ((ins and 0x100000) != 0) { fN = res < 0; fZ = res == 0L }
+                      }
+                      (ins and 0x0E000090) == 0x90 && (ins and 0x60) != 0 -> {
+                          val pre = (ins and 0x1000000) != 0
+                          val up = (ins and 0x800000) != 0
+                          val wb = (ins and 0x200000) != 0
+                          val ld = (ins and 0x100000) != 0
+                          val sh = (ins shr 5) and 3
+                          val off = if ((ins and 0x400000) != 0) ((ins shr 4) and 0xF0) or (ins and 15) else g(ins and 15)
+                          val base = g(rn)
+                          val nb = if (up) base + off else base - off
+                          val addr = if (pre) nb else base
+                          if (!ld) wr16(addr, r[rd] and 0xFFFF)
+                          if ((!pre || wb) && !(ld && rn == rd)) setR(rn, nb)
+                          if (ld) {
+                              val v = when (sh) {
+                                  1 -> rd16(addr).rotateRight((addr and 1) * 8)
+                                  2 -> (rd8(addr) shl 24) shr 24
+                                  else -> if ((addr and 1) != 0) (rd8(addr) shl 24) shr 24 else (rd16(addr) shl 16) shr 16
+                              }
+                              setR(rd, v)
+                          }
+                      }
+                      (ins and 0x0FBF0FFF) == 0x010F0000 -> r[rd] = if ((ins and 0x400000) != 0) spsr() else getCpsr()
+                      (ins and 0x0FB0FFF0) == 0x0120F000 || (ins and 0x0FB0F000) == 0x0320F000 -> {
+                          var mask = 0
+                          if ((ins and 0x10000) != 0) mask = mask or 0xFF
+                          if ((ins and 0x80000) != 0) mask = mask or HI
+                          val v = if ((ins and 0x2000000) != 0) (ins and 255).rotateRight(((ins shr 8) and 15) * 2) else g(ins and 15)
+                          if ((ins and 0x400000) != 0) {
+                              val i = mi(ctl)
+                              if (i != 0) spsrB[i] = (spsrB[i] and mask.inv()) or (v and mask)
+                          } else {
+                              if ((ctl and 0x1F) == 0x10) mask = mask and HI
+                              setCpsr((getCpsr() and mask.inv()) or (v and mask))
+                          }
+                      }
+                      (ins and 0x0C000000) == 0 -> {
+                          val opc = (ins shr 21) and 15
+                          val s = (ins and 0x100000) != 0
+                          val op2: Int
+                          if ((ins and 0x2000000) != 0) {
+                              val rot = ((ins shr 8) and 15) * 2
+                              op2 = (ins and 255).rotateRight(rot)
+                              shC = if (rot == 0) fC else op2 < 0
+                          } else {
+                              val rm = ins and 15
+                              val type = (ins shr 5) and 3
+                              if ((ins and 0x10) != 0) {
+                                  val rv = if (rm == 15) r[15] + 8 else r[rm]
+                                  op2 = shift(type, rv, r[(ins shr 8) and 15] and 255, false)
+                              } else {
+                                  op2 = shift(type, g(rm), (ins shr 7) and 31, true)
+                              }
+                          }
+                          val test = opc in 8..11
+                          val res = aluOp(opc, g(rn), op2, s || test, shC)
+                          if (!test) {
+                              if (rd == 15 && s) { setCpsr(spsr()); setR(15, res) } else setR(rd, res)
+                          }
+                      }
+                      (ins and 0x0C000000) == 0x04000000 -> {
+                          val ld = (ins and 0x100000) != 0
+                          val byte = (ins and 0x400000) != 0
+                          val pre = (ins and 0x1000000) != 0
+                          val up = (ins and 0x800000) != 0
+                          val wb = (ins and 0x200000) != 0
+                          val off = if ((ins and 0x2000000) == 0) ins and 0xFFF
+                                    else shift((ins shr 5) and 3, g(ins and 15), (ins shr 7) and 31, true)
+                          val base = g(rn)
+                          val nb = if (up) base + off else base - off
+                          val addr = if (pre) nb else base
+                          if (!ld) {
+                              val v = if (rd == 15) r[15] + 8 else r[rd]
+                              if (byte) wr8(addr, v and 255) else wr32(addr, v)
+                          }
+                          if ((!pre || wb) && !(ld && rn == rd)) setR(rn, nb)
+                          if (ld) {
+                              val v = if (byte) rd8(addr) else rd32(addr).rotateRight((addr and 3) * 8)
+                              setR(rd, v)
+                          }
+                      }
+                      (ins and 0x0E000000) == 0x08000000 -> {
+                          val list = ins and 0xFFFF
+                          val pre = (ins and 0x1000000) != 0
+                          val up = (ins and 0x800000) != 0
+                          val sbit = (ins and 0x400000) != 0
+                          val wb = (ins and 0x200000) != 0
+                          val ld = (ins and 0x100000) != 0
+                          val n = Integer.bitCount(list)
+                          if (n > 0) {
+                              val base = g(rn)
+                              var a = if (up) (if (pre) base + 4 else base) else (if (pre) base - 4 * n else base - 4 * n + 4)
+                              val nb = if (up) base + 4 * n else base - 4 * n
+                              if (ld && wb) r[rn] = nb
+                              for (k in 0..15) {
+                                  if (((list shr k) and 1) != 0) {
+                                      if (ld) {
+                                          val v = rd32(a)
+                                          if (k == 15) { if (sbit) setCpsr(spsr()); setR(15, v) } else r[k] = v
+                                      } else {
+                                          wr32(a, if (k == 15) r[15] + 8 else r[k])
+                                      }
+                                      a += 4
+                                  }
+                              }
+                              if (!ld && wb) r[rn] = nb
+                          }
+                      }
+                      (ins and 0x0E000000) == 0x0A000000 -> {
+                          if ((ins and 0x1000000) != 0) r[14] = r[15]
+                          r[15] = r[15] + 4 + ((ins shl 8) shr 6)
+                      }
+                      (ins and 0x0F000000) == 0x0F000000 -> swi((ins and 0xFFFFFF) shr 16)
+                  }
+              }
+
+              private fun thShift(type: Int, rd: Int, a: Int, b: Int) {
+                  val x = shift(type, a, b and 255, false)
+                  r[rd] = x; fN = x < 0; fZ = x == 0; fC = shC
+              }
+
+              private fun thumb() {
+                  pcOff = 2
+                  val pc = r[15]
+                  val op = rd16(pc)
+                  r[15] = pc + 2
+                  val rd = op and 7
+                  val rs = (op shr 3) and 7
+                  when {
+                      op < 0x1800 -> {
+                          val x = shift((op shr 11) and 3, r[rs], (op shr 6) and 31, true)
+                          r[rd] = x; fN = x < 0; fZ = x == 0; fC = shC
+                      }
+                      op < 0x2000 -> {
+                          val v = if ((op and 0x400) != 0) (op shr 6) and 7 else r[(op shr 6) and 7]
+                          r[rd] = aluOp(if ((op and 0x200) != 0) 2 else 4, r[rs], v, true, false)
+                      }
+                      op < 0x4000 -> {
+                          val d = (op shr 8) and 7
+                          val imm = op and 255
+                          when ((op shr 11) and 3) {
+                              0 -> r[d] = aluOp(13, 0, imm, true, fC)
+                              1 -> aluOp(10, r[d], imm, true, false)
+                              2 -> r[d] = aluOp(4, r[d], imm, true, false)
+                              else -> r[d] = aluOp(2, r[d], imm, true, false)
+                          }
+                      }
+                      op < 0x4400 -> {
+                          val a = r[rd]
+                          val b = r[rs]
+                          when ((op shr 6) and 15) {
+                              0 -> r[rd] = aluOp(0, a, b, true, fC)
+                              1 -> r[rd] = aluOp(1, a, b, true, fC)
+                              2 -> thShift(0, rd, a, b)
+                              3 -> thShift(1, rd, a, b)
+                              4 -> thShift(2, rd, a, b)
+                              5 -> r[rd] = aluOp(5, a, b, true, false)
+                              6 -> r[rd] = aluOp(6, a, b, true, false)
+                              7 -> thShift(3, rd, a, b)
+                              8 -> aluOp(8, a, b, true, fC)
+                              9 -> r[rd] = aluOp(2, 0, b, true, false)
+                              10 -> aluOp(10, a, b, true, false)
+                              11 -> aluOp(11, a, b, true, false)
+                              12 -> r[rd] = aluOp(12, a, b, true, fC)
+                              13 -> { val m = a * b; r[rd] = m; fN = m < 0; fZ = m == 0 }
+                              14 -> r[rd] = aluOp(14, a, b, true, fC)
+                              else -> r[rd] = aluOp(15, a, b, true, fC)
+                          }
+                      }
+                      op < 0x4800 -> {
+                          val hd = (op and 7) or ((op and 0x80) shr 4)
+                          val hs = (op shr 3) and 15
+                          when ((op shr 8) and 3) {
+                              0 -> setR(hd, g(hd) + g(hs))
+                              1 -> aluOp(10, g(hd), g(hs), true, false)
+                              2 -> setR(hd, g(hs))
+                              else -> bx(g(hs))
+                          }
+                      }
+                      op < 0x5000 -> {
+                          val d = (op shr 8) and 7
+                          r[d] = rd32(((r[15] + 2) and 3.inv()) + ((op and 255) shl 2))
+                      }
+                      op < 0x6000 -> {
+                          val addr = r[rs] + r[(op shr 6) and 7]
+                          when ((op shr 9) and 7) {
+                              0 -> wr32(addr, r[rd])
+                              1 -> wr16(addr, r[rd] and 0xFFFF)
+                              2 -> wr8(addr, r[rd] and 255)
+                              3 -> r[rd] = (rd8(addr) shl 24) shr 24
+                              4 -> r[rd] = rd32(addr).rotateRight((addr and 3) * 8)
+                              5 -> r[rd] = rd16(addr).rotateRight((addr and 1) * 8)
+                              6 -> r[rd] = rd8(addr)
+                              else -> r[rd] = if ((addr and 1) != 0) (rd8(addr) shl 24) shr 24 else (rd16(addr) shl 16) shr 16
+                          }
+                      }
+                      op < 0x8000 -> {
+                          val byte = (op and 0x1000) != 0
+                          val off = (op shr 6) and 31
+                          val addr = r[rs] + (if (byte) off else off shl 2)
+                          if ((op and 0x800) != 0) {
+                              r[rd] = if (byte) rd8(addr) else rd32(addr).rotateRight((addr and 3) * 8)
+                          } else {
+                              if (byte) wr8(addr, r[rd] and 255) else wr32(addr, r[rd])
+                          }
+                      }
+                      op < 0x9000 -> {
+                          val addr = r[rs] + (((op shr 6) and 31) shl 1)
+                          if ((op and 0x800) != 0) r[rd] = rd16(addr).rotateRight((addr and 1) * 8) else wr16(addr, r[rd] and 0xFFFF)
+                      }
+                      op < 0xA000 -> {
+                          val d = (op shr 8) and 7
+                          val addr = r[13] + ((op and 255) shl 2)
+                          if ((op and 0x800) != 0) r[d] = rd32(addr).rotateRight((addr and 3) * 8) else wr32(addr, r[d])
+                      }
+                      op < 0xB000 -> {
+                          val d = (op shr 8) and 7
+                          val b = if ((op and 0x800) != 0) r[13] else ((r[15] + 2) and 3.inv())
+                          r[d] = b + ((op and 255) shl 2)
+                      }
+                      op < 0xC000 -> {
+                          if ((op and 0xFF00) == 0xB000) {
+                              val imm = (op and 127) shl 2
+                              r[13] += if ((op and 0x80) != 0) -imm else imm
+                          } else if ((op and 0xF600) == 0xB400) {
+                              val list = op and 255
+                              val extra = (op and 0x100) != 0
+                              if ((op and 0x800) == 0) {
+                                  r[13] -= 4 * (Integer.bitCount(list) + (if (extra) 1 else 0))
+                                  var a = r[13]
+                                  for (k in 0..7) if (((list shr k) and 1) != 0) { wr32(a, r[k]); a += 4 }
+                                  if (extra) wr32(a, r[14])
+                              } else {
+                                  var a = r[13]
+                                  for (k in 0..7) if (((list shr k) and 1) != 0) { r[k] = rd32(a); a += 4 }
+                                  if (extra) { setR(15, rd32(a)); a += 4 }
+                                  r[13] = a
+                              }
+                          }
+                      }
+                      op < 0xD000 -> {
+                          val b = (op shr 8) and 7
+                          val list = op and 255
+                          var a = r[b]
+                          val ld = (op and 0x800) != 0
+                          for (k in 0..7) {
+                              if (((list shr k) and 1) != 0) {
+                                  if (ld) r[k] = rd32(a) else wr32(a, r[k])
+                                  a += 4
+                              }
+                          }
+                          if (!(ld && ((list shr b) and 1) != 0)) r[b] = a
+                      }
+                      op < 0xE000 -> {
+                          val c = (op shr 8) and 15
+                          if (c == 15) swi(op and 255)
+                          else if (cond(c)) r[15] = r[15] + 2 + ((op shl 24) shr 23)
+                      }
+                      op < 0xE800 -> r[15] = r[15] + 2 + ((op shl 21) shr 20)
+                      else -> {
+                          if ((op and 0x800) == 0) {
+                              r[14] = r[15] + 2 + ((op shl 21) shr 9)
+                          } else {
+                              val t = r[14] + ((op and 0x7FF) shl 1)
+                              r[14] = r[15] or 1
+                              r[15] = t and 1.inv()
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/gba/MainActivity.kt <<'EOF'
+          package com.example.gba
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.graphics.Bitmap
+          import android.graphics.Canvas
+          import android.graphics.Color
+          import android.graphics.Paint
+          import android.graphics.Rect
+          import android.os.Bundle
+          import android.view.MotionEvent
+          import android.view.View
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          val DEMO_WORDS = longArrayOf(
+              0xE3A00404, 0xE3A01C04, 0xE2811003, 0xE1C010B0, 0xE3A02406, 0xE3A03000,
+              0xE3A04C96, 0xE0C230B2, 0xE2833007, 0xE2544001, 0x1AFFFFFB, 0xEAFFFFFE
+          )
+
+          fun demoRom(): ByteArray {
+              val out = ByteArray(DEMO_WORDS.size * 4)
+              for (i in DEMO_WORDS.indices) {
+                  val w = DEMO_WORDS[i].toInt()
+                  for (b in 0 until 4) out[i * 4 + b] = (w ushr (8 * b)).toByte()
+              }
+              return out
+          }
+
+          class Screen(ctx: Context, private val gba: Gba) : View(ctx) {
+              private val bmp = Bitmap.createBitmap(240, 160, Bitmap.Config.ARGB_8888)
+              private val paint = Paint()
+              private val dst = Rect()
+              override fun onDraw(c: Canvas) {
+                  bmp.setPixels(gba.screen, 0, 240, 0, 0, 240, 160)
+                  dst.set(0, 0, width, height)
+                  c.drawBitmap(bmp, null, dst, paint)
+              }
+              override fun onMeasure(w: Int, h: Int) {
+                  val ws = MeasureSpec.getSize(w)
+                  setMeasuredDimension(ws, ws * 2 / 3)
+              }
+          }
+
+          class MainActivity : Activity() {
+              private val gba = Gba()
+              private lateinit var screen: Screen
+              private lateinit var status: TextView
+              @Volatile private var running = false
+              @Volatile private var paused = false
+              @Volatile private var alive = true
+              private var worker: Thread? = null
+
+              private fun startThread() {
+                  if (worker != null) return
+                  val t = Thread {
+                      while (alive) {
+                          val t0 = System.nanoTime()
+                          if (running && !paused) {
+                              try {
+                                  gba.runFrame()
+                              } catch (e: Throwable) {
+                                  running = false
+                                  val m = "Erro: " + e + " PC=0x" + Integer.toHexString(gba.r[15])
+                                  runOnUiThread { status.text = m }
+                              }
+                              screen.postInvalidate()
+                          }
+                          val dt = 16666667L - (System.nanoTime() - t0)
+                          if (dt > 0) Thread.sleep(dt / 1000000L, (dt % 1000000L).toInt())
+                      }
+                  }
+                  worker = t
+                  t.start()
+              }
+
+              private fun play(bytes: ByteArray, name: String) {
+                  running = false
+                  gba.load(bytes)
+                  running = true
+                  status.text = "Rodando: " + name + " (" + bytes.size + " bytes)"
+              }
+
+              private fun keyBtn(label: String, bit: Int): Button {
+                  val b = Button(this)
+                  b.text = label
+                  b.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> gba.keys = gba.keys and (1 shl bit).inv()
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> gba.keys = gba.keys or (1 shl bit)
+                      }
+                      true
+                  }
+                  return b
+              }
+
+              private fun rowOf(vararg views: View): LinearLayout {
+                  val row = LinearLayout(this)
+                  for (v in views) row.addView(v, LinearLayout.LayoutParams(0, -1, 1f))
+                  return row
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setPadding(16, 40, 16, 16)
+                  root.setBackgroundColor(0xFF121413.toInt())
+
+                  screen = Screen(this, gba)
+                  root.addView(screen, LinearLayout.LayoutParams(-1, -2))
+
+                  status = TextView(this)
+                  status.setTextColor(Color.WHITE)
+                  status.textSize = 12f
+                  status.text = "Carregue uma ROM .gba ou toque em Demo."
+                  root.addView(status, LinearLayout.LayoutParams(-1, -2))
+
+                  val bar = LinearLayout(this)
+                  val load = Button(this)
+                  load.text = "Carregar ROM"
+                  load.setOnClickListener {
+                      val i = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                      i.addCategory(Intent.CATEGORY_OPENABLE)
+                      i.type = "*/*"
+                      startActivityForResult(i, 1)
+                  }
+                  val demo = Button(this)
+                  demo.text = "Demo"
+                  demo.setOnClickListener { play(demoRom(), "demo") }
+                  bar.addView(load, LinearLayout.LayoutParams(0, -2, 1f))
+                  bar.addView(demo, LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(bar, LinearLayout.LayoutParams(-1, -2))
+
+                  val shoulders = LinearLayout(this)
+                  shoulders.addView(keyBtn("L", 9), LinearLayout.LayoutParams(0, -2, 1f))
+                  shoulders.addView(keyBtn("Select", 2), LinearLayout.LayoutParams(0, -2, 1f))
+                  shoulders.addView(keyBtn("Start", 3), LinearLayout.LayoutParams(0, -2, 1f))
+                  shoulders.addView(keyBtn("R", 8), LinearLayout.LayoutParams(0, -2, 1f))
+                  root.addView(shoulders, LinearLayout.LayoutParams(-1, -2))
+
+                  val dpad = LinearLayout(this)
+                  dpad.orientation = LinearLayout.VERTICAL
+                  dpad.addView(rowOf(View(this), keyBtn("↑", 6), View(this)), LinearLayout.LayoutParams(-1, 0, 1f))
+                  dpad.addView(rowOf(keyBtn("←", 5), View(this), keyBtn("→", 4)), LinearLayout.LayoutParams(-1, 0, 1f))
+                  dpad.addView(rowOf(View(this), keyBtn("↓", 7), View(this)), LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val ab = LinearLayout(this)
+                  ab.orientation = LinearLayout.VERTICAL
+                  ab.addView(keyBtn("A", 0), LinearLayout.LayoutParams(-1, 0, 1f))
+                  ab.addView(keyBtn("B", 1), LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  val bottom = LinearLayout(this)
+                  bottom.addView(dpad, LinearLayout.LayoutParams(0, -1, 3f))
+                  bottom.addView(ab, LinearLayout.LayoutParams(0, -1, 2f))
+                  root.addView(bottom, LinearLayout.LayoutParams(-1, 0, 1f))
+
+                  setContentView(root)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  paused = false
+                  startThread()
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  paused = true
+              }
+
+              override fun onDestroy() {
+                  super.onDestroy()
+                  alive = false
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 1 && resultCode == RESULT_OK) {
+                      val uri = data?.data ?: return
+                      val bytes = contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return
+                      play(bytes, uri.lastPathSegment ?: "rom")
+                  }
+              }
+          }
+          EOF
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Compilar
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gba-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
